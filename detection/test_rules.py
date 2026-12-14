@@ -1,8 +1,13 @@
+import asyncio
+import json
+
 import pytest
 
 import config
+from api import server
 from detection import rules
 from detection.rules import MaintenanceWindow, Reading
+from pipeline import runner
 
 DAY = config.INTERVALS_PER_DAY
 
@@ -33,6 +38,19 @@ def test_late_window_boundary_is_inclusive():
     slots = config.LATE_WINDOW_SECONDS // config.INTERVAL_SECONDS
     assert not rules.is_late(100 - slots, 100)
     assert rules.is_late(100 - slots - 1, 100)
+
+
+def test_real_kpi_headers_map_counter_and_prb_columns(tmp_path):
+    path = tmp_path / "kpi_5min.csv"
+    path.write_text(
+        "ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,drop_calls,call_attempts,avail_sec\n"
+        "10,2026-12-07T00:00:00Z,S1-1,1234,0.42,7,0,9,300\n",
+        encoding="utf-8",
+    )
+
+    [row] = list(runner.read_table(path, config.KPI_COLUMNS))
+
+    assert row == ["2026-12-07T00:00:00Z", "S1-1", "10", "1234", "0.42", "300", "7"]
 
 
 # R3
@@ -149,3 +167,66 @@ def test_sleeping_cell_is_flagged():
 )
 def test_not_sleeping(rows):
     assert rules.detect_sleeping_cells("S1-1", rows) is None
+
+
+def test_api_json_responses_include_handover_ref(monkeypatch):
+    outputs = {
+        "summary.json": {"clean_readings": 1},
+        "incidents.json": [],
+        "sleeping_cells.json": [],
+        "heatmap.json": {"cells": [{"cell_id": "S1-1"}], "grid": ["M" * 576]},
+        "cell_series.json": {"S1-1": {"slots": [], "traffic_mb": [], "prb_pct": []}},
+    }
+    monkeypatch.setattr(server, "load_output", lambda name: outputs[name])
+
+    async def get(path):
+        path_only, _, query = path.partition("?")
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path_only,
+            "raw_path": path_only.encode(),
+            "query_string": query.encode(),
+            "root_path": "",
+            "headers": [],
+            "server": ("testserver", 80),
+            "client": ("testclient", 12345),
+        }
+        messages = []
+        request_sent = False
+
+        async def receive():
+            nonlocal request_sent
+            if request_sent:
+                return {"type": "http.disconnect"}
+            request_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        await server.app(scope, receive, send)
+        status = next(message["status"] for message in messages if message["type"] == "http.response.start")
+        body = b"".join(
+            message.get("body", b"")
+            for message in messages
+            if message["type"] == "http.response.body"
+        )
+        return status, json.loads(body)
+
+    paths_and_statuses = [
+        ("/api/summary", 200),
+        ("/api/incidents", 200),
+        ("/api/sleeping-cells", 200),
+        ("/api/heatmap", 200),
+        ("/api/cells/S1-1", 200),
+        ("/api/incidents?planned=invalid", 422),
+        ("/api/not-found", 404),
+    ]
+    for path, expected_status in paths_and_statuses:
+        status, payload = asyncio.run(get(path))
+        assert status == expected_status
+        assert payload["handover_ref"] == "NOC-3910"

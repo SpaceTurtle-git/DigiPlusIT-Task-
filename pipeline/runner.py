@@ -7,6 +7,7 @@ import multiprocessing as mp
 import queue
 import sys
 import time
+import tracemalloc
 import traceback
 import zlib
 from collections.abc import Iterator, Sequence
@@ -71,7 +72,13 @@ def load_cells(path: Path) -> dict[str, Cell]:
         if row:
             cell_id, site_id, vendor, cluster, band, status, decommissioned = row
             cells[cell_id] = Cell(
-                cell_id, site_id, cluster, vendor, band, status, decommissioned or None
+                cell_id=cell_id,
+                site_id=site_id,
+                cluster=cluster,
+                vendor=vendor,
+                band_mhz=band,
+                status=status,
+                decommissioned_at=decommissioned or None,
             )
     return cells
 
@@ -135,11 +142,23 @@ class Shard:
             for cell_id, reading in self.buffer.pop(interval).items():
                 self.closed.setdefault(cell_id, []).append(reading)
 
-    def analyse(self, owned: Sequence[Cell], windows: dict[str, list[MaintenanceWindow]]) -> dict[str, Any]:
+    def analyse(
+        self,
+        owned: Sequence[Cell],
+        windows: dict[str, list[MaintenanceWindow]],
+    ) -> dict[str, Any]:
         """Run the detection rules for every site this worker owns."""
         result: dict[str, Any] = {
-            "clean": 0, "bytes": 0, "restarts": 0, "late": self.late, "invalid": self.invalid,
-            "incidents": [], "sleeping": [], "grids": {}, "series": {}, "vendor_prb": self.vendor_prb,
+            "clean": 0,
+            "bytes": 0,
+            "restarts": 0,
+            "late": self.late,
+            "invalid": self.invalid,
+            "incidents": [],
+            "sleeping": [],
+            "grids": {},
+            "series": {},
+            "vendor_prb": self.vendor_prb,
         }
         sites: dict[str, list[Cell]] = {}
         for cell in owned:
@@ -174,7 +193,12 @@ class Shard:
                 suspect = rules.detect_sleeping_cells(cell.cell_id, active[cell.cell_id])
                 if suspect:
                     result["sleeping"].append(
-                        {**suspect, "site_id": site_id, "vendor": cell.vendor, "cluster": cell.cluster}
+                        {
+                            **suspect,
+                            "site_id": site_id,
+                            "vendor": cell.vendor,
+                            "cluster": cell.cluster,
+                        }
                     )
                 result["grids"][cell.cell_id] = build_grid(
                     cell, active[cell.cell_id], incidents, site_windows, suspect
@@ -245,8 +269,11 @@ def worker_main(
     cells: dict[str, Cell],
     windows: dict[str, list[MaintenanceWindow]],
     workers: int,
+    measure_memory: bool = False,
 ) -> None:
     try:
+        if measure_memory:
+            tracemalloc.start()
         shard = Shard(cells)
         interval_cache: dict[str, int | None] = {}
         while (batch := inbox.get()) is not None:
@@ -266,7 +293,11 @@ def worker_main(
                     shard.invalid += 1
         shard.flush(everything=True)
         owned = [c for c in cells.values() if shard_for(c.cell_id, workers) == worker_id]
-        outbox.put(("ok", shard.analyse(owned, windows)))
+        result = shard.analyse(owned, windows)
+        if measure_memory:
+            _, result["_peak_memory_bytes"] = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+        outbox.put(("ok", result))
     except Exception:
         outbox.put(("error", traceback.format_exc()))
 
@@ -289,12 +320,17 @@ def process_feed(
     cells: dict[str, Cell],
     windows: dict[str, list[MaintenanceWindow]],
     workers: int,
+    measure_memory: bool = False,
 ) -> tuple[int, int, list[dict[str, Any]]]:
     """Returns (raw_rows, malformed_rows, per-worker results)."""
     outbox: Any = mp.Queue()
     inboxes: list[Any] = [mp.Queue(maxsize=config.QUEUE_MAX_BATCHES) for _ in range(workers)]
     processes = [
-        mp.Process(target=worker_main, args=(i, inboxes[i], outbox, cells, windows, workers), daemon=True)
+        mp.Process(
+            target=worker_main,
+            args=(i, inboxes[i], outbox, cells, windows, workers, measure_memory),
+            daemon=True,
+        )
         for i in range(workers)
     ]
     for process in processes:
@@ -367,7 +403,7 @@ def build_outputs(
 ) -> dict[str, Any]:
     clean = sum(r["clean"] for r in results)
     late = sum(r["late"] for r in results)
-    invalid = malformed + sum(r["invalid"] for r in results)
+    invalid = malformed + sum(result["invalid"] for result in results)
 
     vendors: dict[str, list[float]] = {}
     for result in results:
@@ -394,7 +430,11 @@ def build_outputs(
         "total_restarts": sum(r["restarts"] for r in results),
         "unplanned_incidents": sum(not i["planned"] for i in incidents),
         "planned_incidents": sum(i["planned"] for i in incidents),
-        "mean_prb_pct": round(sum(s[1] for s in vendors.values()) / prb_n, 2) if prb_n else None,
+        "mean_prb_pct": (
+            round(sum(stats[1] for stats in vendors.values()) / prb_n, 2)
+            if prb_n
+            else None
+        ),
         "sleeping_cells": [s["cell_id"] for s in sleeping],
         "vendor_prb_stats": {
             vendor: {
@@ -430,30 +470,66 @@ def write_outputs(output_dir: Path, documents: dict[str, Any]) -> None:
         temporary.replace(output_dir / name)
 
 
-def run_pipeline(data_dir: Path, output_dir: Path, workers: int, benchmark: bool = False) -> dict[str, Any]:
+def run_pipeline(
+    data_dir: Path,
+    output_dir: Path,
+    workers: int,
+    benchmark: bool = False,
+) -> dict[str, Any]:
     if workers < 1:
         raise ValueError("--workers must be at least 1")
     cells = load_cells(data_dir / "cells.csv")
     windows = load_maintenance(data_dir / "maintenance.csv")
 
     timings: list[dict[str, Any]] = []
+    metric_snapshots: list[dict[str, Any]] = []
     for count in (1, 4) if benchmark else (workers,):
+        if benchmark:
+            tracemalloc.start()
         started = time.perf_counter()
-        raw_rows, malformed, results = process_feed(data_dir / "kpi_5min.csv", cells, windows, count)
+        try:
+            raw_rows, malformed, results = process_feed(
+                data_dir / "kpi_5min.csv",
+                cells,
+                windows,
+                count,
+                measure_memory=benchmark,
+            )
+            _, coordinator_peak_bytes = tracemalloc.get_traced_memory() if benchmark else (0, 0)
+        finally:
+            if benchmark:
+                tracemalloc.stop()
         seconds = time.perf_counter() - started
-        timings.append({
+        timing = {
             "workers": count,
             "rows": raw_rows,
             "seconds": round(seconds, 3),
             "rows_per_sec": round(raw_rows / seconds),
-        })
+        }
+        if benchmark:
+            worker_peak_bytes = sum(result.get("_peak_memory_bytes", 0) for result in results)
+            timing["peak_memory_mb"] = round(
+                (coordinator_peak_bytes + worker_peak_bytes) / (1024 * 1024),
+                2,
+            )
+            metric_snapshots.append(
+                build_outputs(raw_rows, malformed, results, cells)["summary.json"]
+            )
+        timings.append(timing)
+
+    if benchmark and metric_snapshots[0] != metric_snapshots[1]:
+        raise RuntimeError("1-worker and 4-worker pipeline metrics do not match")
 
     documents = build_outputs(raw_rows, malformed, results, cells)
     if benchmark:
         documents["summary.json"]["benchmark"] = timings
-        print(f"{'workers':>8}{'seconds':>10}{'rows/sec':>12}")
+        print(f"{'workers':>8}{'seconds':>10}{'rows/sec':>12}{'peak MB':>12}")
         for t in timings:
-            print(f"{t['workers']:>8}{t['seconds']:>10.3f}{t['rows_per_sec']:>12,}")
+            print(
+                f"{t['workers']:>8}{t['seconds']:>10.3f}"
+                f"{t['rows_per_sec']:>12,}{t['peak_memory_mb']:>12.2f}"
+            )
+        print("metrics: identical for 1 and 4 workers")
     write_outputs(output_dir, documents)
     return documents["summary.json"]
 

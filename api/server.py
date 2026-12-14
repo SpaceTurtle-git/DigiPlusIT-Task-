@@ -14,6 +14,7 @@ import config
 
 ROOT = Path(__file__).resolve().parent.parent
 INDEX_HTML = ROOT / "web" / "index.html"
+DEFAULT_OUTPUT_DIR = ROOT / "output"
 
 app = FastAPI(title="NOC Night Shift Handover")
 
@@ -45,7 +46,8 @@ async def inject_handover_ref(
 
 
 def load_output(name: str) -> Any:
-    path = Path(os.environ.get("NOC_OUTPUT_DIR", ROOT / "output")) / name
+    output_dir = Path(os.environ.get("NOC_OUTPUT_DIR", DEFAULT_OUTPUT_DIR))
+    path = output_dir / name
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -66,7 +68,8 @@ def incidents(
 ) -> dict[str, Any]:
     filters = {"planned": planned, "site_id": site_id, "vendor": vendor, "cluster": cluster}
     rows = [
-        row for row in load_output("incidents.json")
+        row
+        for row in load_output("incidents.json")
         if all(value is None or row[key] == value for key, value in filters.items())
     ]
     return {"count": len(rows), "incidents": rows}
@@ -92,9 +95,18 @@ def cell_detail(cell_id: str) -> dict[str, Any]:
                 "cell": cell,
                 "grid": grid,
                 "series": load_output("cell_series.json").get(cell_id, {}),
-                "incidents": [i for i in load_output("incidents.json") if cell_id in i["cells"]],
+                "incidents": [
+                    incident
+                    for incident in load_output("incidents.json")
+                    if cell_id in incident["cells"]
+                ],
                 "sleeping": next(
-                    (s for s in load_output("sleeping_cells.json") if s["cell_id"] == cell_id), None
+                    (
+                        suspect
+                        for suspect in load_output("sleeping_cells.json")
+                        if suspect["cell_id"] == cell_id
+                    ),
+                    None,
                 ),
             }
     raise HTTPException(404, f"unknown cell: {cell_id}")
