@@ -175,6 +175,57 @@
     .footer-label { display: block; margin-bottom: 5px; color: var(--muted); font: 9px var(--mono); letter-spacing: .09em; text-transform: uppercase; }
     .quality-note { color: #91a1b6; line-height: 1.6; }
 
+    /* Larger type and stronger supporting text for a control-room viewing distance. */
+    :root { --muted: #a8b6ca; --dim: #8292aa; }
+    body { font-size: 15px; line-height: 1.6; }
+    .eyebrow { font-size: 11px; }
+    h1 { font-size: clamp(21px, 2.35vw, 29px); }
+    .ref { font-size: 13px; }
+    .ready-line { font-size: 12px; }
+    .clock-label, .footer-label { font-size: 10px; }
+    .clock-value { font-size: 14px; }
+    .status { font-size: 12px; }
+    .cr-banner { font-size: 11px; }
+    .nav-pill { min-height: 36px; font-size: 13px; }
+    .shortcut { font-size: 11px; }
+    .section-kicker { font-size: 12px; }
+    .brief-copy { font-size: 14px; line-height: 1.55; }
+    .kpi-label { font-size: 12px; }
+    .kpi-value { font-size: 16px; }
+    .kpi-unit { font-size: 10px; }
+    .kpi-foot { font-size: 10px; }
+    .panel-title { font-size: 18px; }
+    .panel-subtitle { font-size: 13px; }
+    .control { min-height: 38px; font-size: 13px; }
+    .search-wrap .control { width: 190px; }
+    .issue-toggle { min-height: 38px; font-size: 12px; }
+    .chip { min-height: 30px; font-size: 12px; }
+    .map-axis { font-size: 10px; }
+    #labels { font-size: 9px; }
+    .map-hud { font-size: 12px; }
+    .map-hud strong { font-size: 12px; }
+    .map-legend { font-size: 12px; }
+    .map-note { font-size: 10px; }
+    table { min-width: 1060px; font-size: 12px; }
+    th { font-size: 10px; }
+    td .sub { font-size: 10px; }
+    .badge { font-size: 10px; }
+    .tab { min-height: 34px; font-size: 12px; }
+    .sleep-cell { font-size: 15px; }
+    .sleep-duration { font-size: 12px; }
+    .sleep-window { font-size: 11px; }
+    .sleep-evidence { font-size: 12px; }
+    .chart-legend { font-size: 10px; }
+    .pipeline-footer { font-size: 12px; }
+    .footer-label { font-size: 10px; }
+    .drawer-kicker { font-size: 10px; }
+    .drawer-title { font-size: 25px; }
+    .meta-pill { font-size: 11px; }
+    .drawer-stat, .drawer-stat strong { font-size: 12px; }
+    .drawer-section-title { font-size: 12px; }
+    .drawer-item { font-size: 12px; }
+    .drawer-empty, .empty-state { font-size: 13px; }
+
     .drawer-scrim { position: fixed; z-index: 40; inset: 0; visibility: hidden; opacity: 0; background: rgba(1, 4, 10, .56); backdrop-filter: blur(3px); transition: opacity .28s ease, visibility .28s ease; }
     .drawer-scrim.open { visibility: visible; opacity: 1; }
     .drawer { position: fixed; z-index: 41; inset: 0 0 0 auto; display: flex; flex-direction: column; width: min(560px, 100vw); padding: 22px; border-left: 1px solid var(--line-strong); background: rgba(9, 15, 27, .97); box-shadow: -20px 0 60px rgba(0, 0, 0, .36); backdrop-filter: blur(20px); transform: translateX(102%); transition: transform .38s cubic-bezier(.2, .8, .2, 1); }
@@ -218,8 +269,9 @@
       .header-right { flex-direction: column-reverse; align-items: flex-end; gap: 10px; }
       .clocks { gap: 9px; }
       .clock { min-width: 0; text-align: right; }
-      .clock-value { font-size: 10px; }
-      .status { font-size: 9px; }
+      .clock-value { font-size: 12px; }
+      .clock-label { font-size: 9px; }
+      .status { font-size: 10px; }
       .brand-mark { width: 35px; height: 35px; }
       .ref { display: block; margin-top: 4px; }
       .section-nav { width: 100%; overflow-x: auto; justify-content: flex-start; }
@@ -228,6 +280,7 @@
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .kpi-card { min-height: 83px; padding: 12px; }
       .kpi-value { font-size: 20px; }
+      .kpi-label { font-size: 12px; }
       .health-tools { width: 100%; }
       .search-wrap, .search-wrap .control { flex: 1; width: 100%; }
       .sleep-grid { grid-template-columns: 1fr; }
