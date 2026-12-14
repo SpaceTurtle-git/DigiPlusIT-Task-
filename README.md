@@ -181,6 +181,15 @@ python -m pytest -v
 
 The 29 tests cover ingest-sequence deduplication, watermark boundaries, actual CSV headers, traffic counter behavior, vendor PRB normalization, incident thresholds and maintenance windows, sleeping-cell rules, incremental late-row equivalence to a full rerun, clean-state schema validation, and the API handover-reference contract (including error responses).
 
+## Screenshots
+
+<img width="1626" height="931" alt="image" src="https://github.com/user-attachments/assets/0d1d9727-8ce1-4c4e-853f-4cfa1b7dfed3" />
+
+<img width="1590" height="590" alt="image" src="https://github.com/user-attachments/assets/323ac7a0-b307-4056-8d66-579754d5dce1" />
+
+<img width="1583" height="765" alt="image" src="https://github.com/user-attachments/assets/d0992e3a-f977-4abe-a73f-51b554548571" />
+
+
 ## What was cut and limitations
 
 - Persistent state and API outputs are JSON files, not a transactional database. The patch writes multiple artifacts locally; this exercise does not provide database transactions, backups, or concurrent-writer coordination.
