@@ -1,5 +1,7 @@
 import asyncio
 import json
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -89,11 +91,15 @@ def test_missing_row_is_not_down_and_breaks_the_run():
     assert incidents({"S1-1": [reading(5, avail=None), reading(6, avail=None)]}) == []
 
 
-def test_two_intervals_make_an_incident():
-    [incident] = incidents({"S1-1": down(12, 13)})
+def test_two_intervals_are_not_an_incident():
+    assert incidents({"S1-1": down(12, 13)}) == []
+
+
+def test_three_intervals_make_an_incident():
+    [incident] = incidents({"S1-1": down(12, 13, 14)})
     assert incident["start_utc"] == "2026-12-07T01:00:00Z"
-    assert incident["end_utc"] == "2026-12-07T01:10:00Z"
-    assert incident["duration_min"] == 10
+    assert incident["end_utc"] == "2026-12-07T01:15:00Z"
+    assert incident["duration_min"] == 15
     assert not incident["planned"]
 
 
@@ -104,7 +110,7 @@ def test_overlapping_cells_merge_into_one_site_incident():
 
 
 def test_touching_runs_stay_separate():
-    assert len(incidents({"S1-1": down(10, 11), "S1-2": down(12, 13)})) == 2
+    assert len(incidents({"S1-1": down(10, 11, 12), "S1-2": down(13, 14, 15)})) == 2
 
 
 # R6
@@ -121,15 +127,15 @@ def window(start, end, site="S1"):
 @pytest.mark.parametrize(
     "maintenance, planned",
     [
-        (window("2026-12-07 06:30", "2026-12-07 06:40"), True),  # exact fit
+        (window("2026-12-07 06:30", "2026-12-07 06:45"), True),  # exact fit
         (window("2026-12-07 06:35", "2026-12-07 07:00"), False),  # starts too late
-        (window("2026-12-07 06:00", "2026-12-07 06:35"), False),  # ends too early
-        (window("2026-12-07 01:00", "2026-12-07 01:10"), False),  # IST misread as UTC
-        (window("2026-12-07 06:30", "2026-12-07 06:40", "S2"), False),  # other site
+        (window("2026-12-07 06:00", "2026-12-07 06:40"), False),  # ends too early
+        (window("2026-12-07 01:00", "2026-12-07 01:15"), False),  # IST misread as UTC
+        (window("2026-12-07 06:30", "2026-12-07 06:45", "S2"), False),  # other site
     ],
 )
 def test_planned_requires_full_containment(maintenance, planned):
-    [incident] = incidents({"S1-1": down(12, 13)}, [maintenance])  # 01:00-01:10 UTC
+    [incident] = incidents({"S1-1": down(12, 13, 14)}, [maintenance])  # 01:00-01:15 UTC
     assert incident["planned"] is planned
     assert incident["ticket"] == ("CHG1" if planned else None)
 
@@ -167,6 +173,81 @@ def test_sleeping_cell_is_flagged():
 )
 def test_not_sleeping(rows):
     assert rules.detect_sleeping_cells("S1-1", rows) is None
+
+
+def test_incremental_late_merge_matches_full_rerun(tmp_path):
+    header = (
+        "ingest_seq,ts,cell_id,dl_bytes_total,prb_util,rrc_conn,"
+        "drop_calls,call_attempts,avail_sec\n"
+    )
+
+    def row(seq, slot, cell_id, counter, avail):
+        timestamp = rules.format_utc(rules.interval_start(slot))
+        return f"{seq},{timestamp},{cell_id},{counter},40,10,0,10,{avail}\n"
+
+    initial_rows = [
+        row(1, 0, "S1-1", 100, 300),
+        row(2, 1, "S1-1", 200, 300),
+        row(3, 3, "S1-1", 400, 0),
+        row(4, 4, "S1-1", 500, 0),
+        row(5, 6, "S1-2", 100, 0),
+        row(6, 7, "S1-2", 200, 0),
+    ]
+    late_rows = [
+        row(7, 2, "S1-1", 300, 0),  # fills the gap, creating a 3-slot incident
+        row(20, 0, "S1-1", 110, 300),  # replaces the older row by R1
+    ]
+
+    incremental_data = tmp_path / "incremental_data"
+    full_data = tmp_path / "full_data"
+    incremental_output = tmp_path / "incremental_output"
+    full_output = tmp_path / "full_output"
+    incremental_data.mkdir()
+    full_data.mkdir()
+    for data_dir in (incremental_data, full_data):
+        (data_dir / "cells.csv").write_text(
+            "cell_id,site_id,cluster,vendor,band_mhz,status,decommissioned_at\n"
+            "S1-1,S1,CL-01,ALPHA,700,active,\n"
+            "S1-2,S1,CL-01,ALPHA,1800,active,\n",
+            encoding="utf-8",
+        )
+        (data_dir / "maintenance.csv").write_text(
+            "ticket,site_id,activity,start_ist,end_ist\n",
+            encoding="utf-8",
+        )
+    main_feed = incremental_data / "kpi_5min.csv"
+    main_feed.write_text(header + "".join(initial_rows), encoding="utf-8")
+    late_path = incremental_data / "kpi_late.csv"
+    late_path.write_text(header + "".join(late_rows), encoding="utf-8")
+    (full_data / "kpi_5min.csv").write_text(
+        header + "".join(initial_rows + late_rows),
+        encoding="utf-8",
+    )
+
+    runner.run_pipeline(incremental_data, incremental_output, workers=1)
+    main_feed.rename(incremental_data / "main_feed_removed_before_patch.csv")
+    patched_summary = runner.apply_late_change(
+        incremental_output,
+        late_path,
+        min_incident_intervals=3,
+    )
+    full_summary = runner.run_pipeline(full_data, full_output, workers=1)
+
+    assert patched_summary["clean_readings"] == 7
+    assert patched_summary["change_request"]["gaps_filled"] == 1
+    assert patched_summary["change_request"]["replaced"] == 1
+    assert patched_summary["change_request"]["re_read_main_feed"] is False
+    patched_summary.pop("change_request")
+    assert patched_summary == full_summary
+
+    patched_incidents = json.loads((incremental_output / "incidents.json").read_text())
+    assert len(patched_incidents) == 1
+    assert patched_incidents[0]["cells"] == ["S1-1"]
+    assert patched_incidents[0]["duration_min"] == 15
+    for filename in ("incidents.json", "sleeping_cells.json", "heatmap.json", "cell_series.json"):
+        patched = json.loads((incremental_output / filename).read_text())
+        full = json.loads((full_output / filename).read_text())
+        assert patched == full
 
 
 def test_api_json_responses_include_handover_ref(monkeypatch):

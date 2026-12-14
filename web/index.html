@@ -25,6 +25,7 @@
         <div class="text-cyan-400 uppercase tracking-[.25em] text-xs">DigiPlus IT · Network operations</div>
         <h1 class="text-3xl font-bold mt-1">Night shift handover <span id="ref" class="text-sm text-cyan-300"></span></h1>
         <p class="muted mt-1">07–09 Dec 2026 · 480 cells · 5 minute intervals · UTC</p>
+        <p id="changeBanner" class="hidden mt-2 inline-flex rounded-full border border-violet-700 bg-violet-950/60 px-3 py-1 text-xs text-violet-200" role="status"></p>
       </div>
       <div id="status" class="muted">Connecting to live pipeline…</div>
     </header>
@@ -157,6 +158,13 @@ function renderKpis() {
     kpiCard('Throughput · 4 workers', `${formattedRate(4)} rows/s`, 'text-cyan-300'),
   ].join('');
   $('#ref').textContent = summary.handover_ref;
+  if (summary.change_request) {
+    const change = summary.change_request;
+    const banner = $('#changeBanner');
+    banner.textContent = `CR applied · ${change.min_incident_intervals}-interval rule · `
+      + `+${formatNumber(change.late_rows)} late rows (incremental)`;
+    banner.classList.remove('hidden');
+  }
 }
 
 function drawHeatmap() {

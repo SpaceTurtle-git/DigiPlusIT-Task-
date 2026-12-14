@@ -19,7 +19,7 @@ BYTES_PER_MB: Final[int] = 1_000_000
 
 # R4 / R5
 DOWN_AVAIL_THRESHOLD: Final[int] = 0  # down when avail_sec <= this
-MIN_INCIDENT_INTERVALS: Final[int] = 2
+MIN_INCIDENT_INTERVALS: Final[int] = 3
 
 # R6: maintenance.csv is in IST (UTC+05:30)
 IST_OFFSET_MINUTES: Final[int] = 330

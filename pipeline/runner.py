@@ -30,6 +30,17 @@ class Cell(NamedTuple):
     decommissioned_at: str | None
 
 
+CLEAN_STATE_READING_FIELDS = (
+    "ts_slot",
+    "ingest_seq",
+    "dl_bytes_total",
+    "prb_util",
+    "rrc_conn",
+    "avail_sec",
+    "vol_bytes",
+)
+
+
 def site_of(cell_id: str) -> str:
     return cell_id.split("-")[0]
 
@@ -124,6 +135,7 @@ class Shard:
                 prb_pct=rules.normalize_prb(cell.vendor, prb),
                 avail_sec=_to_int(avail),
                 rrc_conn=float(rrc) if rrc else None,
+                raw_prb=float(prb) if prb else None,
             )
         except ValueError:
             self.invalid += 1
@@ -158,6 +170,8 @@ class Shard:
             "sleeping": [],
             "grids": {},
             "series": {},
+            "state_readings": {},
+            "cell_metrics": {},
             "vendor_prb": self.vendor_prb,
         }
         sites: dict[str, list[Cell]] = {}
@@ -173,6 +187,17 @@ class Shard:
                 result["bytes"] += sum(r.vol_bytes for r in readings)
                 for reading in readings:
                     self._count_prb(cell.vendor, reading.prb_pct)
+                prb_readings = [reading for reading in readings if reading.prb_pct is not None]
+                raw_prb_values = [reading.raw_prb for reading in prb_readings]
+                result["cell_metrics"][cell.cell_id] = {
+                    "traffic_bytes": sum(reading.vol_bytes for reading in readings),
+                    "restarts": restarts,
+                    "prb_samples": len(prb_readings),
+                    "prb_sum_pct": sum(reading.prb_pct for reading in prb_readings),
+                    "prb_raw_min": min(raw_prb_values) if raw_prb_values else None,
+                    "prb_raw_max": max(raw_prb_values) if raw_prb_values else None,
+                }
+                result["state_readings"][cell.cell_id] = _serialize_readings(readings)
                 result["series"][cell.cell_id] = {
                     "slots": [r.interval for r in readings],
                     "traffic_mb": [round(r.vol_bytes / config.BYTES_PER_MB, 3) for r in readings],
@@ -399,7 +424,11 @@ def _parse_interval(ts: str) -> int | None:
 
 
 def build_outputs(
-    raw_rows: int, malformed: int, results: list[dict[str, Any]], cells: dict[str, Cell]
+    raw_rows: int,
+    malformed: int,
+    results: list[dict[str, Any]],
+    cells: dict[str, Cell],
+    windows: dict[str, list[MaintenanceWindow]],
 ) -> dict[str, Any]:
     clean = sum(r["clean"] for r in results)
     late = sum(r["late"] for r in results)
@@ -418,6 +447,12 @@ def build_outputs(
     sleeping = sorted((s for r in results for s in r["sleeping"]), key=lambda s: s["cell_id"])
     grids = {cell_id: grid for r in results for cell_id, grid in r["grids"].items()}
     series = {cell_id: points for r in results for cell_id, points in r["series"].items()}
+    state_readings = {
+        cell_id: readings for r in results for cell_id, readings in r["state_readings"].items()
+    }
+    cell_metrics = {
+        cell_id: metrics for r in results for cell_id, metrics in r["cell_metrics"].items()
+    }
     ordered = sorted(cells)
 
     summary = {
@@ -452,12 +487,35 @@ def build_outputs(
         "cells": [cells[c]._asdict() for c in ordered],
         "grid": [grids[c] for c in ordered],
     }
+    sleeping_by_cell = {suspect["cell_id"]: suspect for suspect in sleeping}
+    clean_state = {
+        "schema_version": 2,
+        "reading_fields": list(CLEAN_STATE_READING_FIELDS),
+        "cells": {
+            cell_id: {
+                "metadata": cell._asdict(),
+                "readings": state_readings[cell_id],
+                "metrics": cell_metrics[cell_id],
+                "grid": grids[cell_id],
+                "series": series[cell_id],
+                "sleeping": sleeping_by_cell.get(cell_id),
+            }
+            for cell_id, cell in cells.items()
+        },
+        "maintenance": {
+            site_id: [window._asdict() for window in site_windows]
+            for site_id, site_windows in windows.items()
+        },
+        "incidents": incidents,
+        "summary": summary,
+    }
     return {
         "summary.json": summary,
         "incidents.json": incidents,
         "sleeping_cells.json": sleeping,
         "heatmap.json": heatmap,
         "cell_series.json": series,
+        "clean_state.json": clean_state,
     }
 
 
@@ -468,6 +526,305 @@ def write_outputs(output_dir: Path, documents: dict[str, Any]) -> None:
         temporary = output_dir / f"{name}.tmp"
         temporary.write_text(json.dumps(documents[name], separators=(",", ":")), encoding="utf-8")
         temporary.replace(output_dir / name)
+
+
+def _clean_state_row_dict(row: dict[str, Any] | Sequence[Any]) -> dict[str, Any]:
+    """Decode one compact column-ordered reading row from clean_state.json."""
+    if isinstance(row, dict):
+        return row
+    return dict(zip(CLEAN_STATE_READING_FIELDS, row, strict=True))
+
+
+def _restore_readings(
+    rows: Sequence[dict[str, Any] | Sequence[Any]],
+    vendor: str,
+) -> list[Reading]:
+    """Rebuild rule inputs from persisted cleaned state without touching the KPI feed."""
+    restored = []
+    for row in rows:
+        row_data = _clean_state_row_dict(row)
+        restored.append(
+            Reading(
+                interval=row_data["ts_slot"],
+                ingest_seq=row_data["ingest_seq"],
+                counter_bytes=row_data["dl_bytes_total"],
+                prb_pct=rules.normalize_prb(
+                    vendor,
+                    "" if row_data["prb_util"] is None else str(row_data["prb_util"]),
+                ),
+                avail_sec=row_data["avail_sec"],
+                rrc_conn=row_data["rrc_conn"],
+                vol_bytes=row_data.get("vol_bytes", 0),
+                raw_prb=row_data["prb_util"],
+            )
+        )
+    return restored
+
+
+def _serialize_readings(readings: Sequence[Reading]) -> list[list[Any]]:
+    """Serialize readings as compact arrays using CLEAN_STATE_READING_FIELDS order."""
+    return [
+        [
+            reading.interval,
+            reading.ingest_seq,
+            reading.counter_bytes,
+            reading.raw_prb,
+            reading.rrc_conn,
+            reading.avail_sec,
+            reading.vol_bytes,
+        ]
+        for reading in readings
+    ]
+
+
+def apply_late_change(
+    output_dir: Path,
+    late_path: Path,
+    min_incident_intervals: int = config.MIN_INCIDENT_INTERVALS,
+) -> dict[str, Any]:
+    """Apply a late KPI file from clean_state.json; never opens the main KPI feed."""
+    started = time.perf_counter()
+    if late_path.name.lower() == "kpi_5min.csv":
+        raise ValueError("--apply-late accepts a supplemental file, not kpi_5min.csv")
+    if min_incident_intervals < 1:
+        raise ValueError("--min-incident-intervals must be at least 1")
+
+    state_path = output_dir / "clean_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if state.get("schema_version") != 2:
+        raise ValueError(f"unsupported clean-state schema in {state_path}")
+
+    cell_states: dict[str, dict[str, Any]] = state["cells"]
+    cells = {
+        cell_id: Cell(**cell_state["metadata"])
+        for cell_id, cell_state in cell_states.items()
+    }
+    windows = {
+        site_id: [MaintenanceWindow(**window) for window in site_windows]
+        for site_id, site_windows in state["maintenance"].items()
+    }
+    indexed_readings: dict[str, dict[int, dict[str, Any]]] = {}
+    affected_cells: set[str] = set()
+    affected_sites: set[str] = set()
+    late_rows = gaps_filled = replaced = invalid_late_rows = 0
+
+    with late_path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        required = {
+            "ingest_seq", "ts", "cell_id", "dl_bytes_total", "prb_util",
+            "rrc_conn", "avail_sec",
+        }
+        missing = required - set(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"{late_path.name}: missing columns: {', '.join(sorted(missing))}")
+
+        for row in reader:
+            late_rows += 1
+            cell_id = (row.get("cell_id") or "").strip()
+            cell_state = cell_states.get(cell_id)
+            interval = _parse_interval((row.get("ts") or "").strip())
+            try:
+                if cell_state is None or interval is None:
+                    raise ValueError("unknown cell or invalid timestamp")
+                counter_text = (row.get("dl_bytes_total") or "").strip()
+                prb_text = (row.get("prb_util") or "").strip()
+                rrc_text = (row.get("rrc_conn") or "").strip()
+                availability_text = (row.get("avail_sec") or "").strip()
+                incoming = {
+                    "ts_slot": interval,
+                    "ingest_seq": int((row.get("ingest_seq") or "").strip()),
+                    "dl_bytes_total": _to_int(counter_text),
+                    "prb_util": float(prb_text) if prb_text else None,
+                    "rrc_conn": float(rrc_text) if rrc_text else None,
+                    "avail_sec": _to_int(availability_text),
+                    "vol_bytes": 0,
+                }
+            except (KeyError, TypeError, ValueError):
+                invalid_late_rows += 1
+                continue
+
+            if cell_id not in indexed_readings:
+                indexed_readings[cell_id] = {
+                    row["ts_slot"]: row
+                    for row in (
+                        _clean_state_row_dict(reading)
+                        for reading in cell_state["readings"]
+                    )
+                }
+            readings = indexed_readings[cell_id]
+            existing = readings.get(interval)
+            if existing is None:
+                readings[interval] = incoming
+                gaps_filled += 1
+            elif incoming["ingest_seq"] > existing["ingest_seq"]:
+                readings[interval] = incoming
+                replaced += 1
+            else:
+                continue
+            affected_cells.add(cell_id)
+            affected_sites.add(cells[cell_id].site_id)
+
+    # Update counters, PRB, traffic deltas, and sleeping detection only for changed cells.
+    for cell_id in affected_cells:
+        cell_state = cell_states[cell_id]
+        cell = cells[cell_id]
+        restored = _restore_readings(
+            sorted(indexed_readings[cell_id].values(), key=lambda row: row["ts_slot"]),
+            cell.vendor,
+        )
+        traffic_readings, restarts = rules.compute_cell_traffic(restored)
+        cell_state["readings"] = _serialize_readings(traffic_readings)
+        prb_readings = [reading for reading in traffic_readings if reading.prb_pct is not None]
+        raw_values = [reading.raw_prb for reading in prb_readings]
+        cell_state["metrics"] = {
+            "traffic_bytes": sum(reading.vol_bytes for reading in traffic_readings),
+            "restarts": restarts,
+            "prb_samples": len(prb_readings),
+            "prb_sum_pct": sum(reading.prb_pct for reading in prb_readings),
+            "prb_raw_min": min(raw_values) if raw_values else None,
+            "prb_raw_max": max(raw_values) if raw_values else None,
+        }
+        cell_state["series"] = {
+            "slots": [reading.interval for reading in traffic_readings],
+            "traffic_mb": [
+                round(reading.vol_bytes / config.BYTES_PER_MB, 3)
+                for reading in traffic_readings
+            ],
+            "prb_pct": [reading.prb_pct for reading in traffic_readings],
+        }
+        cutoff = _decommission_interval(cell)
+        active = [reading for reading in traffic_readings if reading.interval < cutoff]
+        cell_state["sleeping"] = rules.detect_sleeping_cells(cell_id, active)
+
+    # The rule threshold changed globally, so incidents are re-evaluated from saved state.
+    previous_threshold = config.MIN_INCIDENT_INTERVALS
+    config.MIN_INCIDENT_INTERVALS = min_incident_intervals
+    try:
+        active_by_cell: dict[str, list[Reading]] = {}
+        cells_by_site: dict[str, dict[str, list[Reading]]] = {}
+        for cell_id, cell in cells.items():
+            readings = _restore_readings(cell_states[cell_id]["readings"], cell.vendor)
+            cutoff = _decommission_interval(cell)
+            active = [reading for reading in readings if reading.interval < cutoff]
+            active_by_cell[cell_id] = active
+            cells_by_site.setdefault(cell.site_id, {})[cell_id] = active
+
+        incidents: list[dict[str, Any]] = []
+        incidents_by_site: dict[str, list[rules.Incident]] = {}
+        for site_id, site_readings in cells_by_site.items():
+            site_incidents = rules.detect_site_incidents(
+                site_id,
+                site_readings,
+                windows.get(site_id, []),
+            )
+            incidents_by_site[site_id] = site_incidents
+            site_cells = [cell for cell in cells.values() if cell.site_id == site_id]
+            first_cell = site_cells[0]
+            incidents.extend(
+                {
+                    **incident,
+                    "vendor": first_cell.vendor,
+                    "cluster": first_cell.cluster,
+                }
+                for incident in site_incidents
+            )
+    finally:
+        config.MIN_INCIDENT_INTERVALS = previous_threshold
+
+    incidents.sort(key=lambda incident: (incident["start_utc"], incident["site_id"]))
+    sleeping = sorted(
+        (cell_state["sleeping"] for cell_state in cell_states.values() if cell_state["sleeping"]),
+        key=lambda suspect: suspect["cell_id"],
+    )
+    # Grid status includes short down blips; rebuild it from persisted readings and new incidents.
+    for cell_id, cell in cells.items():
+        cell_states[cell_id]["grid"] = build_grid(
+            cell,
+            active_by_cell[cell_id],
+            incidents_by_site[cell.site_id],
+            windows.get(cell.site_id, []),
+            cell_states[cell_id]["sleeping"],
+        )
+
+    previous_summary = state["summary"]
+    raw_rows = previous_summary["raw_rows"] + late_rows
+    invalid_rows = previous_summary["invalid_rows"] + invalid_late_rows
+    clean_readings = sum(len(cell_state["readings"]) for cell_state in cell_states.values())
+    duplicates_dropped = raw_rows - clean_readings - previous_summary["late_dropped"] - invalid_rows
+    traffic_bytes = sum(cell_state["metrics"]["traffic_bytes"] for cell_state in cell_states.values())
+    total_restarts = sum(cell_state["metrics"]["restarts"] for cell_state in cell_states.values())
+
+    vendor_totals: dict[str, list[float]] = {}
+    for cell_id, cell_state in cell_states.items():
+        vendor = cells[cell_id].vendor
+        metrics = cell_state["metrics"]
+        count = metrics["prb_samples"]
+        if not count:
+            continue
+        raw_min = metrics["prb_raw_min"]
+        raw_max = metrics["prb_raw_max"]
+        totals = vendor_totals.setdefault(vendor, [0, 0.0, raw_min, raw_max])
+        totals[0] += count
+        totals[1] += metrics["prb_sum_pct"]
+        totals[2] = min(totals[2], raw_min)
+        totals[3] = max(totals[3], raw_max)
+
+    prb_count = sum(values[0] for values in vendor_totals.values())
+    summary = {
+        **previous_summary,
+        "raw_rows": raw_rows,
+        "clean_readings": clean_readings,
+        "duplicates_dropped": duplicates_dropped,
+        "invalid_rows": invalid_rows,
+        "total_traffic_gb": round(traffic_bytes / config.BYTES_PER_GB, 2),
+        "total_restarts": total_restarts,
+        "unplanned_incidents": sum(not incident["planned"] for incident in incidents),
+        "planned_incidents": sum(incident["planned"] for incident in incidents),
+        "mean_prb_pct": round(
+            sum(values[1] for values in vendor_totals.values()) / prb_count,
+            2,
+        ) if prb_count else None,
+        "sleeping_cells": [suspect["cell_id"] for suspect in sleeping],
+        "vendor_prb_stats": {
+            vendor: {
+                "samples": count,
+                "raw_min": raw_min,
+                "raw_max": raw_max,
+                "mean_pct": round(total / count, 2),
+                "treated_as_ratio": vendor in config.RATIO_VENDORS,
+            }
+            for vendor, (count, total, raw_min, raw_max) in sorted(vendor_totals.items())
+        },
+        "change_request": {
+            "late_file": late_path.name,
+            "late_rows": late_rows,
+            "gaps_filled": gaps_filled,
+            "replaced": replaced,
+            "min_incident_intervals": min_incident_intervals,
+            "re_read_main_feed": False,
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+            "affected_sites": sorted(affected_sites),
+        },
+    }
+    state["incidents"] = incidents
+    state["summary"] = summary
+    state["change_request"] = summary["change_request"]
+    ordered_cells = sorted(cells)
+    heatmap = {
+        "cells": [cells[cell_id]._asdict() for cell_id in ordered_cells],
+        "grid": [cell_states[cell_id]["grid"] for cell_id in ordered_cells],
+    }
+    series = {cell_id: cell_states[cell_id]["series"] for cell_id in ordered_cells}
+    documents = {
+        "summary.json": summary,
+        "incidents.json": incidents,
+        "sleeping_cells.json": sleeping,
+        "heatmap.json": heatmap,
+        "cell_series.json": series,
+        "clean_state.json": state,
+    }
+    write_outputs(output_dir, documents)
+    return summary
 
 
 def run_pipeline(
@@ -513,14 +870,14 @@ def run_pipeline(
                 2,
             )
             metric_snapshots.append(
-                build_outputs(raw_rows, malformed, results, cells)["summary.json"]
+                build_outputs(raw_rows, malformed, results, cells, windows)["summary.json"]
             )
         timings.append(timing)
 
     if benchmark and metric_snapshots[0] != metric_snapshots[1]:
         raise RuntimeError("1-worker and 4-worker pipeline metrics do not match")
 
-    documents = build_outputs(raw_rows, malformed, results, cells)
+    documents = build_outputs(raw_rows, malformed, results, cells, windows)
     if benchmark:
         documents["summary.json"]["benchmark"] = timings
         print(f"{'workers':>8}{'seconds':>10}{'rows/sec':>12}{'peak MB':>12}")
@@ -540,8 +897,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--benchmark", action="store_true", help="time 1 and 4 workers")
+    parser.add_argument("--apply-late", type=Path, help="incrementally apply a late KPI CSV")
+    parser.add_argument(
+        "--min-incident-intervals",
+        type=int,
+        default=config.MIN_INCIDENT_INTERVALS,
+        help="consecutive down intervals required for an incident",
+    )
     args = parser.parse_args(argv)
     try:
+        if args.apply_late:
+            summary = apply_late_change(
+                args.output_dir,
+                args.apply_late,
+                args.min_incident_intervals,
+            )
+            print(json.dumps(summary, indent=2))
+            return 0
         summary = run_pipeline(args.data_dir, args.output_dir, args.workers, args.benchmark)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"pipeline failed: {error}", file=sys.stderr)

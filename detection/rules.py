@@ -17,6 +17,7 @@ class Reading(NamedTuple):
     avail_sec: int | None
     rrc_conn: float | None
     vol_bytes: int = 0  # traffic in this interval, set by compute_cell_traffic
+    raw_prb: float | None = None  # source value before vendor normalization
 
 
 class MaintenanceWindow(NamedTuple):

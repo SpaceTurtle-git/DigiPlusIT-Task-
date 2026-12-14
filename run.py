@@ -20,7 +20,12 @@ def main() -> int:
 
     output_dir = Path(args.output_dir).resolve()
     required_outputs = (
-        "summary.json", "incidents.json", "sleeping_cells.json", "heatmap.json", "cell_series.json"
+        "summary.json",
+        "incidents.json",
+        "sleeping_cells.json",
+        "heatmap.json",
+        "cell_series.json",
+        "clean_state.json",
     )
     if args.reprocess or any(not (output_dir / name).exists() for name in required_outputs):
         code = runner.main([
