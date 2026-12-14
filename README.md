@@ -183,12 +183,13 @@ The 29 tests cover ingest-sequence deduplication, watermark boundaries, actual C
 
 ## Screenshots
 
-<img width="1626" height="931" alt="image" src="https://github.com/user-attachments/assets/0d1d9727-8ce1-4c4e-853f-4cfa1b7dfed3" />
+<img width="1593" height="942" alt="image" src="https://github.com/user-attachments/assets/6a872520-3b57-457a-975d-e5980e3be80c" />
 
-<img width="1590" height="590" alt="image" src="https://github.com/user-attachments/assets/323ac7a0-b307-4056-8d66-579754d5dce1" />
+<img width="1599" height="737" alt="image" src="https://github.com/user-attachments/assets/f48eb71a-2fa5-4c99-ae62-ba6fbf7db428" />
 
-<img width="1583" height="765" alt="image" src="https://github.com/user-attachments/assets/d0992e3a-f977-4abe-a73f-51b554548571" />
+<img width="1605" height="601" alt="image" src="https://github.com/user-attachments/assets/b5611ba1-a863-40f3-aa8d-284fa11e1aff" />
 
+<img width="1621" height="754" alt="image" src="https://github.com/user-attachments/assets/ce9b67a5-cc7d-4b20-b8b8-a02594c495b5" />
 
 ## What was cut and limitations
 
