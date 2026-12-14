@@ -1,7 +1,6 @@
 import asyncio
 import json
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 
@@ -101,6 +100,16 @@ def test_three_intervals_make_an_incident():
     assert incident["end_utc"] == "2026-12-07T01:15:00Z"
     assert incident["duration_min"] == 15
     assert not incident["planned"]
+
+
+def test_incident_threshold_override_does_not_mutate_default():
+    assert rules.detect_site_incidents(
+        "S1",
+        {"S1-1": down(12, 13, 14)},
+        (),
+        min_incident_intervals=4,
+    ) == []
+    assert config.MIN_INCIDENT_INTERVALS == 3
 
 
 def test_overlapping_cells_merge_into_one_site_incident():
@@ -248,6 +257,18 @@ def test_incremental_late_merge_matches_full_rerun(tmp_path):
         patched = json.loads((incremental_output / filename).read_text())
         full = json.loads((full_output / filename).read_text())
         assert patched == full
+
+
+def test_incremental_patch_rejects_unknown_clean_state_field_order(tmp_path):
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    (output_dir / "clean_state.json").write_text(
+        json.dumps({"schema_version": 2, "reading_fields": ["ingest_seq", "ts_slot"]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="reading-field order"):
+        runner.apply_late_change(output_dir, tmp_path / "kpi_late.csv")
 
 
 def test_api_json_responses_include_handover_ref(monkeypatch):

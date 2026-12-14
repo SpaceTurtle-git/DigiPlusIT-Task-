@@ -593,6 +593,8 @@ def apply_late_change(
     state = json.loads(state_path.read_text(encoding="utf-8"))
     if state.get("schema_version") != 2:
         raise ValueError(f"unsupported clean-state schema in {state_path}")
+    if state.get("reading_fields") != list(CLEAN_STATE_READING_FIELDS):
+        raise ValueError(f"unexpected reading-field order in {state_path}")
 
     cell_states: dict[str, dict[str, Any]] = state["cells"]
     cells = {
@@ -696,40 +698,36 @@ def apply_late_change(
         active = [reading for reading in traffic_readings if reading.interval < cutoff]
         cell_state["sleeping"] = rules.detect_sleeping_cells(cell_id, active)
 
-    # The rule threshold changed globally, so incidents are re-evaluated from saved state.
-    previous_threshold = config.MIN_INCIDENT_INTERVALS
-    config.MIN_INCIDENT_INTERVALS = min_incident_intervals
-    try:
-        active_by_cell: dict[str, list[Reading]] = {}
-        cells_by_site: dict[str, dict[str, list[Reading]]] = {}
-        for cell_id, cell in cells.items():
-            readings = _restore_readings(cell_states[cell_id]["readings"], cell.vendor)
-            cutoff = _decommission_interval(cell)
-            active = [reading for reading in readings if reading.interval < cutoff]
-            active_by_cell[cell_id] = active
-            cells_by_site.setdefault(cell.site_id, {})[cell_id] = active
+    # The threshold changed globally, so evaluate every site from persisted availability data.
+    active_by_cell: dict[str, list[Reading]] = {}
+    cells_by_site: dict[str, dict[str, list[Reading]]] = {}
+    for cell_id, cell in cells.items():
+        readings = _restore_readings(cell_states[cell_id]["readings"], cell.vendor)
+        cutoff = _decommission_interval(cell)
+        active = [reading for reading in readings if reading.interval < cutoff]
+        active_by_cell[cell_id] = active
+        cells_by_site.setdefault(cell.site_id, {})[cell_id] = active
 
-        incidents: list[dict[str, Any]] = []
-        incidents_by_site: dict[str, list[rules.Incident]] = {}
-        for site_id, site_readings in cells_by_site.items():
-            site_incidents = rules.detect_site_incidents(
-                site_id,
-                site_readings,
-                windows.get(site_id, []),
-            )
-            incidents_by_site[site_id] = site_incidents
-            site_cells = [cell for cell in cells.values() if cell.site_id == site_id]
-            first_cell = site_cells[0]
-            incidents.extend(
-                {
-                    **incident,
-                    "vendor": first_cell.vendor,
-                    "cluster": first_cell.cluster,
-                }
-                for incident in site_incidents
-            )
-    finally:
-        config.MIN_INCIDENT_INTERVALS = previous_threshold
+    incidents: list[dict[str, Any]] = []
+    incidents_by_site: dict[str, list[rules.Incident]] = {}
+    for site_id, site_readings in cells_by_site.items():
+        site_incidents = rules.detect_site_incidents(
+            site_id,
+            site_readings,
+            windows.get(site_id, []),
+            min_incident_intervals=min_incident_intervals,
+        )
+        incidents_by_site[site_id] = site_incidents
+        site_cells = [cell for cell in cells.values() if cell.site_id == site_id]
+        first_cell = site_cells[0]
+        incidents.extend(
+            {
+                **incident,
+                "vendor": first_cell.vendor,
+                "cluster": first_cell.cluster,
+            }
+            for incident in site_incidents
+        )
 
     incidents.sort(key=lambda incident: (incident["start_utc"], incident["site_id"]))
     sleeping = sorted(

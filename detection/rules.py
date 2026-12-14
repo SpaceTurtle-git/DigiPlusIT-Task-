@@ -135,17 +135,20 @@ def is_down(reading: Reading) -> bool:
     return reading.avail_sec is not None and reading.avail_sec <= config.DOWN_AVAIL_THRESHOLD
 
 
-def _down_runs(readings: Sequence[Reading]) -> list[tuple[int, int]]:
+def _down_runs(
+    readings: Sequence[Reading],
+    min_incident_intervals: int,
+) -> list[tuple[int, int]]:
     """R5: [start, end) interval runs of consecutive down readings, long enough to count."""
     runs: list[tuple[int, int]] = []
     start = end = -1
     for slot in sorted(r.interval for r in readings if is_down(r)):
         if slot != end:
-            if end - start >= config.MIN_INCIDENT_INTERVALS:
+            if end - start >= min_incident_intervals:
                 runs.append((start, end))
             start = slot
         end = slot + 1
-    if end - start >= config.MIN_INCIDENT_INTERVALS:
+    if end - start >= min_incident_intervals:
         runs.append((start, end))
     return runs
 
@@ -168,12 +171,20 @@ def detect_site_incidents(
     site_id: str,
     cell_readings_map: Mapping[str, Sequence[Reading]],
     maint_windows: Iterable[MaintenanceWindow],
+    min_incident_intervals: int | None = None,
 ) -> list[Incident]:
     """R4-R6: merge overlapping cell outages into site-level incidents."""
+    threshold = (
+        config.MIN_INCIDENT_INTERVALS
+        if min_incident_intervals is None
+        else min_incident_intervals
+    )
+    if threshold < 1:
+        raise ValueError("min_incident_intervals must be at least 1")
     runs = sorted(
         (start, end, cell_id)
         for cell_id, readings in cell_readings_map.items()
-        for start, end in _down_runs(readings)
+        for start, end in _down_runs(readings, threshold)
     )
     merged: list[tuple[int, int, set[str]]] = []
     for start, end, cell_id in runs:
