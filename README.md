@@ -1,87 +1,191 @@
-RECEIPT_PLACEHOLDER
+DGP1.eyJ2IjoxLCJyIjoiMjMyMTA0IiwibiI6IkFybWFhbiBNdWtoZXJqZWUiLCJzIjoxNzk3MjI3MzE1OTYzLCJhIjp7ImExIjoiMjczNzIxIiwiYTIiOiI2Mjc5NC45NiIsImEzIjoiMjAiLCJhNCI6IjQyLjAwIiwiYTUiOiJNSDEyNjItMyxNSDI3OTMtMyxNSDYyOTUtMixNSDY5MDMtMSxNSDgxMDctMiIsImE2IjoiNjI3OTUuODgiLCJhNyI6IjE3In0sInQiOnsiYTEiOlszOTg0MDUzLDM5OTIwOTZdLCJhMiI6WzM5OTc4MzMsNDAwMzA2NF0sImEzIjpbNDAwOTE1MSw0MDA5NDIzXSwiYTQiOls0MDEyODQzLDQwMTM3ODVdLCJhNSI6WzQzNTIyNjAsNDM1MjI2MF0sImE2IjpbNTg2OTg1MSw1ODcyNDk0XSwiYTciOls1ODg0ODk3LDU4ODUzMDJdfSwiY3IiOjQ0NDEyNzQsImciOjU5MzA4NzF9.jsed4j
 
-# NOC Night Shift Handover (NOC-3910)
+# DigiPlus IT · NOC Night Shift Handover
+
+This project turns a two-day, five-minute mobile-network KPI feed into a cleaned handover summary, site incident list, sleeping-cell review, and interactive operations dashboard. The dashboard is served locally by a small FastAPI application and reads JSON artifacts written by the pipeline.
+
+## What is included
+
+```text
+.
+├── api/
+│   └── server.py             FastAPI routes and JSON handover reference middleware
+├── detection/
+│   ├── rules.py              Cleaning, traffic, incident, and sleeping-cell rules
+│   └── test_rules.py         Unit and integration-style rule/API tests
+├── pipeline/
+│   └── runner.py             Streaming CSV pipeline, benchmark, incremental patch
+├── web/
+│   └── index.html            NOC wallboard, styles, charts, filters, and cell drawer
+├── config.py                 Column mappings and rule/format constants
+├── run.py                    Build missing artifacts and start the web server
+├── requirements.txt          Python runtime and test dependencies
+├── cells.csv                 Cell inventory (provided input; gitignored)
+├── maintenance.csv           Planned work windows (provided input; gitignored)
+├── kpi_5min.csv              Main KPI feed (provided input; gitignored)
+└── kpi_late.csv              Late-feed change request (provided input; gitignored)
+```
+
+Generated JSON files are written to `output/` and are also gitignored. The main feed and supporting CSVs are data inputs, not source code, and are excluded from Git by `*.csv` in `.gitignore`.
+
+## Technology stack
+
+- **Python 3.10+** for parsing, rule evaluation, multiprocessing, and JSON output. The project was verified with Python 3.12.
+- **FastAPI + Uvicorn** for the local JSON API and static dashboard route.
+- **Python standard library** for CSV streaming, multiprocessing queues, JSON, timing, and `tracemalloc` memory measurement.
+- **HTML5, CSS, and vanilla JavaScript** for the dashboard; **Chart.js** is loaded from its existing CDN for the day-over-day and inspection charts.
+- **pytest** for the automated rule and API contract tests.
+
+There is no frontend build step or JavaScript package manager. Chart.js requires the browser to be able to load the CDN asset; the API and dashboard files themselves are served locally.
 
 ## Setup and run
 
-Save `kpi_5min.csv`, `cells.csv`, and `maintenance.csv` in the project root. From that folder:
+Place `kpi_5min.csv`, `cells.csv`, and `maintenance.csv` in the project root. To apply the late-feed change request as well, also place `kpi_late.csv` there. In PowerShell, from the project directory:
 
-```bash
-pip install -r requirements.txt
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 python run.py
 ```
 
-The console runs at `http://localhost:8000`. To rebuild the initial artifacts and compact cleaned
-state explicitly, stop the server and run `python -m pipeline.runner --workers 4`. The CSV inputs
-and generated `output/` artifacts are gitignored.
+Open [http://localhost:8000](http://localhost:8000). On first start, `run.py` builds the output artifacts when required files are missing, then starts Uvicorn on port `8000`. Stop the server with `Ctrl+C`.
 
-## Apply the late-feed change request
+To explicitly rebuild all outputs before serving:
 
-After an initial pipeline run has created `output/clean_state.json`, put `kpi_late.csv` in the
-project root and run:
+```powershell
+python run.py --reprocess
+```
 
-```bash
+To build pipeline outputs without starting the web server:
+
+```powershell
+python -m pipeline.runner --data-dir . --output-dir output --workers 4
+```
+
+Use `python run.py --help` and `python -m pipeline.runner --help` for the supported directory and worker options.
+
+## Data and cleaning rules
+
+The main feed covers 48 hours at five-minute intervals (576 slots per cell). The pipeline maps the supplied CSV headers through `config.py`; the KPI counter and PRB columns in the supplied feed are `dl_bytes_total` and `prb_util`.
+
+- **Duplicate readings (R1):** for each `(cell_id, timestamp)`, keep the row with the highest `ingest_seq`.
+- **Late window (R2):** process in event-time order with a two-hour watermark. A reading older than the watermark is counted as late and dropped during the initial feed run. The supplied main feed has a maximum arrival lag of 6,900 seconds, within the configured two-hour window.
+- **Traffic (R3):** convert the cumulative download counter into interval bytes. The first reading contributes zero; a counter decrease is treated as a counter restart and the new counter value is counted for that interval. Blank counters do not advance the remembered counter.
+- **Incidents (R4/R5):** an interval is down when `avail_sec <= 0`. Missing readings break a down streak. An incident requires at least **three consecutive five-minute intervals** (15 minutes); overlapping cell outages at a site are combined into a site-level event. Planned status is applied only when a matching maintenance window fully contains the incident.
+- **Maintenance time (R6):** maintenance timestamps are supplied in IST (UTC+05:30) and converted to UTC before comparison.
+- **PRB data correction (R7):** despite the supplied data dictionary’s claim, **CHARLIE** uses a 0–1 PRB ratio; **ALPHA and BRAVO** use 0–100 percent. CHARLIE values are multiplied by 100. For example, CHARLIE has 49,350 samples, raw maximum `0.995`, and normalized mean `42.12%`; BRAVO has 105,338 samples, raw maximum `99.5`, and mean `42.06%`.
+- **Sleeping cells:** flag a Day 2 streak of at least 12 silent intervals (60 minutes) when the same Day 1 time window averaged more than 50 MB per five minutes and at least 5 RRC connections. Outages are not classified as sleeping cells.
+
+The specific parameters and accepted input headers are centralized in `config.py`.
+
+## Change request: apply the late feed incrementally
+
+Run the initial pipeline at least once so `output/clean_state.json` exists. Then apply the late file and the three-interval incident threshold:
+
+```powershell
 python -m pipeline.runner --apply-late kpi_late.csv --min-incident-intervals 3
 ```
 
-This streams only `kpi_late.csv` and reads the saved cleaned state; it does not open or re-read
-`kpi_5min.csv`. It applies R1 by keeping the highest `ingest_seq` for each cell and interval,
-recomputes traffic, PRB, and sleeping status for changed cells, and reapplies the three-interval
-incident rule using the persisted readings. The updated output includes a `change_request` record
-with row counts, affected sites, elapsed time, and `re_read_main_feed: false`. Run `python run.py`
-again to serve the updated dashboard.
+This command loads the persisted cleaned readings and metadata, then streams the late CSV. It does **not** open or re-read `kpi_5min.csv`. Late readings are inserted when their interval is missing; for an existing `(cell_id, timestamp)`, the row replaces the saved one only if its `ingest_seq` is higher. Traffic, PRB, and sleeping-cell results are recalculated for affected cells. Since the incident rule changed globally, site incidents are recalculated from the persisted availability readings.
 
-## Verified results after the change request
+The summary’s `change_request` object records the late file and row count, inserted gaps, replacements, affected sites, new incident threshold, elapsed time, and `re_read_main_feed: false`. After applying the patch, start or restart the dashboard so it serves the updated artifacts:
 
-The 94-row late file fills 69 missing readings and replaces 25 existing readings. Final results:
+```powershell
+python run.py
+```
 
-| Metric | Result |
+## Pipeline and architecture
+
+1. `pipeline/runner.py` loads the cell inventory and maintenance windows, then streams KPI rows in bounded batches rather than loading the complete CSV into memory.
+2. Rows are routed to multiprocessing workers by a stable CRC32 shard of the site ID. Cells from the same site reach the same worker, allowing site-level outages to be merged there. Bounded queues provide back-pressure.
+3. Each worker applies the two-hour event-time watermark, keeps the highest ingest sequence for each cell and interval, computes interval traffic, and evaluates the detection rules.
+4. The first run persists compact per-cell readings and metadata to `output/clean_state.json`. JSON summaries, incidents, sleeping-cell suspects, heatmap statuses, and chart series are written alongside it.
+5. `api/server.py` serves these artifacts without reprocessing the CSVs. Every JSON API response, including errors such as 404, receives the top-level `"handover_ref": "NOC-3910"` field.
+6. `web/index.html` fetches the API data to render the live wallboard. It includes KPI cards, a 480-cell by 576-interval health map, incident and sleeping-cell tables/cards, filters, and a cell inspection drawer. Selecting a cell opens its metadata, 48-hour traffic/PRB series, related incidents, and sleep window where available.
+
+The incremental patch must read saved state to avoid reopening the main feed. It writes the refreshed summary, incidents, sleeping-cell list, heatmap, cell series, and clean state back to `output/`.
+
+## API routes
+
+| Route | Purpose |
+|---|---|
+| `GET /` | Serve the NOC wallboard HTML. |
+| `GET /api/summary` | Summary KPIs, benchmark data, vendor PRB statistics, and change-request record. |
+| `GET /api/incidents` | Site-level incidents; optional `planned`, `site_id`, `vendor`, and `cluster` filters. |
+| `GET /api/sleeping-cells` | Sleeping-cell suspects and their Day 1/Day 2 chart series. |
+| `GET /api/heatmap` | Cell metadata and compact status strings for each of the 576 intervals. |
+| `GET /api/cells/{cell_id}` | Selected cell details, history, related incidents, and sleeping-cell result. |
+
+Every JSON response has `handover_ref: "NOC-3910"` at its top level. API routes that need generated files return a service error until the pipeline has produced them.
+
+## Verified results
+
+The values below distinguish the original main-feed assessment from the results after the late-feed change request.
+
+### Original assessment (before late backfill)
+
+| Assessment | Result |
 |---|---:|
+| A1 · Clean readings | 273,721 |
+| A2 · Traffic carried | 62,794.96 GB |
+| A3 · Unplanned incidents | 20 |
+| A4 · Mean PRB | 42.00% |
+| A5 · Sleeping cells | `MH1262-3`, `MH2793-3`, `MH6295-2`, `MH6903-1`, `MH8107-2` |
+
+### After the late-feed change request
+
+The supplied late file contains 94 rows: 69 fill gaps and 25 replace existing readings under R1. With the incident minimum set to three consecutive intervals:
+
+| Assessment | Result |
+|---|---:|
+| A6 · Total traffic after change | 62,795.88 GB |
+| A7 · Unplanned incidents after change | 17 |
 | Clean readings | 273,790 |
-| Total traffic | 62,795.88 GB |
-| Unplanned incidents | 17 |
-| Planned incidents | 5 |
+| Planned incidents | 5 (22 total incidents) |
 | Mean PRB | 42.00% |
 | Sleeping cells | `MH1262-3`, `MH2793-3`, `MH6295-2`, `MH6903-1`, `MH8107-2` |
 
-## Data dictionary discrepancy
+These are the results for the supplied data files and configuration, not a promise for other feeds.
 
-The supplied dictionary incorrectly says BRAVO reports PRB as a 0–1 ratio. In the CSV, **CHARLIE**
-uses a 0–1 ratio, while **ALPHA and BRAVO report 0–100%**. For example, CHARLIE's 49,350 clean
-samples have a raw maximum of `0.995` and a normalized mean of 42.12%; BRAVO's 105,338 samples
-reach `99.5` and average 42.06%. The pipeline scales only CHARLIE values by 100. Maintenance
-timestamps are IST and are shifted by 05:30 before comparison with UTC incidents.
+## Benchmark
 
-## Architecture
+The benchmark processes 279,184 rows from the main feed twice, using one and four workers, and checks that both runs produce identical metrics. The recorded run measured:
 
-The initial reader streams raw KPI lines in bounded batches to multiprocessing workers sharded by
-site. Workers deduplicate readings and use a two-hour lateness window; the supplied main feed's
-maximum arrival lag is 6,900 seconds, so it loses no valid rows. The pipeline persists the cleaned
-per-cell rows, metadata, and maintenance windows in `output/clean_state.json`. Rows are stored as
-compact arrays in the field order listed in the state's `reading_fields` entry.
+| Workers | Rows/sec | Peak traced Python memory |
+|---:|---:|---:|
+| 1 | 13,828 | 225.13 MB |
+| 4 | 25,693 | 210.23 MB |
 
-The late-feed command loads that state and streams the supplement. It recomputes traffic, PRB,
-series, and sleeping-cell detection only for cells that were inserted or replaced. Since the
-incident threshold changes globally, it recalculates site incidents from persisted availability
-readings without reopening either CSV. `tracemalloc` measures Python allocations in the coordinator
-and workers; reported peak memory is the sum of their process peaks, not operating-system RSS.
+Run it with:
 
-## Initial-feed benchmark
+```powershell
+python -m pipeline.runner --benchmark
+```
 
-Measured on the 279,184-row main feed with tracing enabled. The benchmark verifies all summary
-metrics match between one and four workers. Timings include worker startup and analysis.
+Benchmark timing includes process startup and analysis. `tracemalloc` measures traced Python allocations in the coordinator and workers; the reported figure adds their measured peaks and is **not** operating-system resident memory (RSS). Results depend on machine, Python version, and system load.
 
-| Workers | Seconds | Rows/sec | Peak traced memory |
-|---:|---:|---:|---:|
-| 1 | 20.189 | 13,828 | 225.13 MB |
-| 4 | 10.866 | 25,693 | 210.23 MB |
+## Dashboard details
 
-## What was cut / trade-offs
+The single-page wallboard shows the NOC reference and Change Request status, UTC/IST clocks, a three-part handover brief, key metrics, and a health map. Operators can filter the map by cluster/vendor/status or search by cell/site; map rows, incident rows, and sleeping-cell cards open the cell inspection drawer. The map hover crosshair and tooltip show the selected cell and interval. Sleeping-cell cards compare Day 1 baseline with Day 2 measurements and shade the detected sleep window. Keyboard shortcuts are `/` for search, `H` for Health Map, `I` for Incidents, `S` for Sleeping Cells, and `Esc` to close the drawer.
 
-- Results use compact JSON artifacts instead of a database such as Postgres or TimescaleDB.
-- The console is one HTML file using Tailwind and Chart.js CDNs instead of a React/Vite build.
-- Sleeping-cell detection uses a transparent 60-minute silent streak and a same-time Day 1 baseline
-  above 50 MB per five minutes with at least 5 average RRC connections. It is tuned for this
-  two-day exercise rather than a general production alarm model.
-- The full heatmap and per-cell series are precomputed for quick reads; a production API would page
-  and cache time ranges instead of returning the whole 48-hour grid.
+The dashboard uses no frontend framework or build process. The chart widgets depend on the Chart.js CDN; other presentation and interaction code is plain HTML, CSS, Canvas, and JavaScript.
+
+## Tests and checks
+
+Install dependencies and run the suite with:
+
+```powershell
+python -m pytest -v
+```
+
+The 29 tests cover ingest-sequence deduplication, watermark boundaries, actual CSV headers, traffic counter behavior, vendor PRB normalization, incident thresholds and maintenance windows, sleeping-cell rules, incremental late-row equivalence to a full rerun, clean-state schema validation, and the API handover-reference contract (including error responses).
+
+## What was cut and limitations
+
+- Persistent state and API outputs are JSON files, not a transactional database. The patch writes multiple artifacts locally; this exercise does not provide database transactions, backups, or concurrent-writer coordination.
+- The compact clean state retains readings and metadata for incremental processing, so it is substantially larger than the summary files. The supplied generated state is about 18.6 MB.
+- Incident and sleeping-cell thresholds are explicit exercise rules. The sleeping-cell heuristic compares two days only and is not a trained or validated production alarm model.
+- The API currently returns the complete heatmap and chart data needed by the page. It does not provide pagination, authentication, authorization, or a production deployment configuration.
+- The dashboard is designed for the supplied 48-hour, 480-cell exercise. It has no live streaming push channel; data refreshes when the page is loaded.
+- No packaging, container, deployment, observability, or load-testing setup is included.
